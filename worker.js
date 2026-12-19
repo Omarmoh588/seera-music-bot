@@ -2,6 +2,7 @@ const SAAVN = "https://jiosaavn-api-privatecvc2.vercel.app";
 let SC_CID = "";
 let LAST = null;
 let LASTLINK = "";
+let LASTERR = "";
 
 async function tg(env, method, payload) {
   const r = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
@@ -9,7 +10,24 @@ async function tg(env, method, payload) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
-  try { return await r.json(); } catch (e) { return {}; }
+  try {
+    const j = await r.json();
+    if (j && j.ok === false) {
+      LASTERR = String(j.description || "error").slice(0, 160);
+      if (payload && payload.business_connection_id && /business/i.test(String(j.description || ""))) {
+        const p2 = Object.assign({}, payload);
+        delete p2.business_connection_id;
+        try {
+          const r2 = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(p2),
+          });
+          const j2 = await r2.json();
+          if (j2 && j2.ok) return j2;
+        } catch (e2) {}
+      }
+    }
+    return j;
+  } catch (e) { return {}; }
 }
 
 function clean(s) {
@@ -815,6 +833,8 @@ export default {
       await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
       const data = String(cq.data || "");
       const chatId = cq.message.chat.id;
+      const bcId = cq.business_connection_id || (cq.message && cq.message.business_connection_id) || "";
+      const cx = bcId ? { business_connection_id: bcId } : null;
       if (data.indexOf("set:") === 0) {
         const st = await getSettings(env);
         const key = data.slice(4);
@@ -837,14 +857,18 @@ export default {
         });
         return new Response("ok");
       }
-      const tmp = await tg(env, "sendMessage", { chat_id: chatId, text: "\u23F3 بجيب الأغنية…" });
+      const tmp = await tg(env, "sendMessage", Object.assign({ chat_id: chatId, text: "\u23F3 بجيب الأغنية… (ممكن تاخد لحد ٢٠ ثانية)" }, cx || {}));
       const tmpId = tmp && tmp.result && tmp.result.message_id;
       const cleanup = async function () {
-        if (tmpId) { try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: tmpId }); } catch (e) {} }
+        if (tmpId) { try { await tg(env, "deleteMessage", Object.assign({ chat_id: chatId, message_id: tmpId }, cx || {})); } catch (e) {} }
       };
       if (data.indexOf("sc:") === 0) {
         const tr = await scTrackById(data.slice(3));
-        if (tr) await sendSoundCloud(env, chatId, tr);
+        let okSc = false;
+        if (tr) okSc = await sendSoundCloud(env, chatId, tr, cx);
+        if (!okSc) {
+          await tg(env, "sendMessage", { chat_id: chatId, text: "مقدرتش أجيب الأغنية دي 🙏 جرّب واحدة تانية." + (LASTERR ? "\n(" + LASTERR + ")" : "") });
+        }
         await cleanup();
         return new Response("ok");
       }
@@ -856,16 +880,16 @@ export default {
         const songs = src === "deezer" ? await deezerArtistSongs(artistId) : await itunesArtistSongs(artistId);
         const song = songs[idx];
         if (song) {
-          const okA = await resolveSong(env, chatId, { title: song.title, artist: song.artist }, song.title + " " + song.artist, null, true);
-          if (!okA) await tg(env, "sendMessage", { chat_id: chatId, text: "مقدرتش أجيب الأغنية دي 🙏 جرّب واحدة تانية." });
+          const okA = await resolveSong(env, chatId, { title: song.title, artist: song.artist }, song.title + " " + song.artist, cx, true);
+          if (!okA) await tg(env, "sendMessage", Object.assign({ chat_id: chatId, text: "مقدرتش أجيب الأغنية دي 🙏 جرّب واحدة تانية." + (LASTERR ? "\n(" + LASTERR + ")" : "") }, cx || {}));
         } else {
-          await tg(env, "sendMessage", { chat_id: chatId, text: "القائمة دي قديمة أو الأغنية مش موجودة 🙏 ابعت اسم المطرب تاني وأنا هجيبلك قائمة جديدة." });
+          await tg(env, "sendMessage", Object.assign({ chat_id: chatId, text: "القائمة دي قديمة أو الأغنية مش موجودة 🙏 ابعت اسم المطرب تاني وأنا هجيبلك قائمة جديدة." }, cx || {}));
         }
         await cleanup();
         return new Response("ok");
       }
       const s = await songById(data.slice(2));
-      if (s) await sendSong(env, chatId, s);
+      if (s) await sendSong(env, chatId, s, cx);
       await cleanup();
       } catch (e) {
         await logErr(env, "cb:" + String(cq.data || ""), e);
@@ -892,15 +916,37 @@ export default {
     if (u.business_message) {
       const bm = u.business_message;
       const bc = bm.business_connection_id;
+      try {
+        if (bc) await env.STATS.put("biz:msg:" + bc, JSON.stringify({ bc: bc, chat_id: bm.chat.id, ts: Date.now() }), { expirationTtl: 2592000 });
+      } catch (e) {}
       const btext = (bm.text || "").trim();
       const mt = btext.match(/^(?:\u064a\u0648\u062a|\/song|\/music|\/\u0627\u063a\u0646\u064a\u0629)\s+(.+)$/i);
       if (mt && bc) {
         const q = mt[1].trim();
         const extra = { business_connection_id: bc, reply_parameters: { message_id: bm.message_id } };
-        const official = await itunesNormalize(q);
-        const okB = await resolveSong(env, bm.chat.id, official, q, extra);
-        if (!okB) {
-          await tg(env, "sendMessage", Object.assign({ chat_id: bm.chat.id, text: "معلش، ملقيتش الأغنية دي 🙏" }, extra));
+        const ck2 = "c:" + norm(q);
+        let sentB = false;
+        try {
+          const cached = await env.STATS.get(ck2);
+          if (cached) {
+            const c = JSON.parse(cached);
+            LAST = null;
+            if (c.src === "sc" && c.id) {
+              const tr = await scTrackById(c.id);
+              if (tr && await sendSoundCloud(env, bm.chat.id, tr, extra)) sentB = true;
+            } else if (c.song) {
+              if (await sendSong(env, bm.chat.id, c.song, extra)) sentB = true;
+            }
+          }
+        } catch (e) {}
+        if (!sentB) {
+          const official = await itunesNormalize(q);
+          LAST = null;
+          sentB = await resolveSong(env, bm.chat.id, official, q, extra, false);
+          if (sentB && LAST) { try { await env.STATS.put(ck2, JSON.stringify(LAST), { expirationTtl: 600 }); } catch (e) {} }
+        }
+        if (!sentB) {
+          await tg(env, "sendMessage", Object.assign({ chat_id: bm.chat.id, text: "معلش، ملقيتش الأغنية دي 🙏 جرّب اسم تاني." + (LASTERR ? "\n(" + LASTERR + ")" : "") }, extra));
         }
       }
       return new Response("ok");
@@ -910,7 +956,9 @@ export default {
     if (!m || !m.text) return new Response("ok");
     const chatId = m.chat.id;
     const fromId = (m.from && m.from.id) || 0;
-    const text = m.text.trim();
+    let text = m.text.trim();
+    const ytM = text.match(/^(?:\u064a\u0648\u062a|\/song|\/music)\s+(.+)$/i);
+    if (ytM) text = ytM[1].trim();
     const isOwner = OWNERS.indexOf(fromId) >= 0;
     await trackUser(env, m.from);
     const bans = await getBans(env);
