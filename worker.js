@@ -76,6 +76,17 @@ function scoreSong(s, qTokens, qNorm) {
   return sc;
 }
 
+function titleMatchRatio(results, query) {
+  const qTokens = norm(query).split(" ").filter(Boolean);
+  let best = 0;
+  for (const s of results) {
+    const title = norm(s.name);
+    const hit = qTokens.filter(function (t) { return title.indexOf(t) >= 0; }).length / Math.max(1, qTokens.length);
+    if (hit > best) best = hit;
+  }
+  return best;
+}
+
 function rankSongs(results, query) {
   const qNorm = norm(query);
   const qTokens = qNorm.split(" ").filter(Boolean);
@@ -102,7 +113,7 @@ async function songById(id) {
 }
 
 
-const SC_CID = "wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t";
+let SC_CID = "";  // set from env.SC_CLIENT_ID at request time
 
 async function scSearch(q) {
   const url = "https://api-v2.soundcloud.com/search/tracks?q=" + encodeURIComponent(q) + "&client_id=" + SC_CID + "&limit=8";
@@ -174,6 +185,7 @@ async function sendSoundCloud(env, chatId, track) {
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("ok");
+    SC_CID = (env && env.SC_CLIENT_ID) || "wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t";
     let u;
     try { u = await request.json(); } catch (e) { return new Response("ok"); }
 
@@ -210,7 +222,21 @@ export default {
     }
 
     const raw = await searchSongs(text);
-    const results = rankSongs(raw, text);
+    let results = rankSongs(raw, text);
+
+    // artist-name-only queries: JioSaavn returns remixes, so try SoundCloud first
+    const artistOnly = raw.length > 0 && titleMatchRatio(raw, text) < 0.4;
+    if (artistOnly || !results.length) {
+      try {
+        const qTokens = norm(text).split(" ").filter(Boolean);
+        const items = await scSearch(text);
+        const pick = scPick(items, qTokens);
+        if (pick) {
+          const okSc = await sendSoundCloud(env, chatId, pick);
+          if (okSc) return new Response("ok");
+        }
+      } catch (e) {}
+    }
     if (!results.length) {
       // fall back to SoundCloud (full tracks, no ffmpeg needed)
       try {
