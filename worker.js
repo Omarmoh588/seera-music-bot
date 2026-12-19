@@ -123,18 +123,38 @@ async function scSearch(q) {
   return d.collection || [];
 }
 
-function scPick(items, qTokens) {
-  const scored = items.map(function (t) {
+function scPick(items, qTokens, qNorm) {
+  const bad = ["cover", "karaoke", "instrumental", "remix", "rmx", "slowed", "reverb", "nightcore",
+    "mashup", "edit", "dj", "tribute", "lofi", "8d",
+    "\u062a\u0648\u0632\u064a\u0639", "\u0631\u064a\u0645\u0643\u0633", "\u0643\u0648\u0641\u0631"];
+  const cands = [];
+  for (const t of items) {
     const dur = Math.round((t.duration || 0) / 1000);
-    if (dur < 60 || dur > 720) return { t: t, sc: -1 };
+    if (dur < 60 || dur > 900) continue;
+    if (t.streamable === false) continue;
+    const pol = String(t.policy || "ALLOW").toUpperCase();
+    if (pol !== "ALLOW" && pol !== "MONETIZE") continue;
     const title = norm(t.title);
     const user = norm((t.user || {}).username);
+    let skip = false;
+    for (const b of bad) {
+      if ((title.indexOf(b) >= 0 || user.indexOf(b) >= 0) && qNorm.indexOf(b) < 0) skip = true;
+    }
+    if (skip) continue;
     let hit = 0;
     for (const w of qTokens) { if (title.indexOf(w) >= 0 || user.indexOf(w) >= 0) hit++; }
-    return { t: t, sc: hit / Math.max(1, qTokens.length) };
-  }).filter(function (x) { return x.sc >= 0.5; });
-  scored.sort(function (a, b) { return b.sc - a.sc; });
-  return scored.length ? scored[0].t : null;
+    const ratio = hit / Math.max(1, qTokens.length);
+    if (ratio < 0.5) continue;
+    let allInTitle = true;
+    for (const w of qTokens) { if (title.indexOf(w) < 0) allInTitle = false; }
+    cands.push({ t: t, all: allInTitle ? 1 : 0, ratio: ratio, plays: t.playback_count || 0 });
+  }
+  cands.sort(function (a, b) {
+    if (b.all !== a.all) return b.all - a.all;
+    if (b.plays !== a.plays) return b.plays - a.plays;
+    return b.ratio - a.ratio;
+  });
+  return cands.length ? cands[0].t : null;
 }
 
 async function scAudioBytes(trackId) {
@@ -225,12 +245,13 @@ export default {
     let results = rankSongs(raw, text);
 
     // artist-name-only queries: JioSaavn returns remixes, so try SoundCloud first
-    const artistOnly = raw.length > 0 && titleMatchRatio(raw, text) < 0.4;
+    const qTokCount = norm(text).split(" ").filter(Boolean).length;
+    const artistOnly = qTokCount <= 2 || (raw.length > 0 && titleMatchRatio(raw, text) < 0.4);
     if (artistOnly || !results.length) {
       try {
         const qTokens = norm(text).split(" ").filter(Boolean);
         const items = await scSearch(text);
-        const pick = scPick(items, qTokens);
+        const pick = scPick(items, qTokens, norm(text));
         if (pick) {
           const okSc = await sendSoundCloud(env, chatId, pick);
           if (okSc) return new Response("ok");
@@ -243,7 +264,7 @@ export default {
         const qn = norm(text);
         const qTokens = qn.split(" ").filter(Boolean);
         const items = await scSearch(text);
-        const pick = scPick(items, qTokens);
+        const pick = scPick(items, qTokens, norm(text));
         if (pick) {
           const okSc = await sendSoundCloud(env, chatId, pick);
           if (okSc) return new Response("ok");
