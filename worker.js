@@ -123,10 +123,11 @@ async function scSearch(q) {
   return d.collection || [];
 }
 
-function scPick(items, qTokens, qNorm) {
+function scRank(items, qTokens, qNorm) {
   const bad = ["cover", "karaoke", "instrumental", "remix", "rmx", "slowed", "reverb", "nightcore",
     "mashup", "edit", "dj", "tribute", "lofi", "8d",
     "\u062a\u0648\u0632\u064a\u0639", "\u0631\u064a\u0645\u0643\u0633", "\u0643\u0648\u0641\u0631"];
+  const minRatio = qTokens.length <= 1 ? 0.99 : 0.4;
   const cands = [];
   for (const t of items) {
     const dur = Math.round((t.duration || 0) / 1000);
@@ -144,17 +145,55 @@ function scPick(items, qTokens, qNorm) {
     let hit = 0;
     for (const w of qTokens) { if (title.indexOf(w) >= 0 || user.indexOf(w) >= 0) hit++; }
     const ratio = hit / Math.max(1, qTokens.length);
-    if (ratio < 0.5) continue;
+    if (ratio < minRatio) continue;
     let allInTitle = true;
     for (const w of qTokens) { if (title.indexOf(w) < 0) allInTitle = false; }
-    cands.push({ t: t, all: allInTitle ? 1 : 0, ratio: ratio, plays: t.playback_count || 0 });
+    let um = 0;
+    for (const w of qTokens) { if (w.length > 2 && user.indexOf(w) >= 0) um++; }
+    cands.push({
+      t: t,
+      verified: (t.user && t.user.verified) ? 1 : 0,
+      um: um / Math.max(1, qTokens.length),
+      plays: t.playback_count || 0,
+      all: allInTitle ? 1 : 0,
+      ratio: ratio,
+    });
   }
   cands.sort(function (a, b) {
-    if (b.all !== a.all) return b.all - a.all;
+    if (b.verified !== a.verified) return b.verified - a.verified;
+    if (b.um !== a.um) return b.um - a.um;
     if (b.plays !== a.plays) return b.plays - a.plays;
+    if (b.all !== a.all) return b.all - a.all;
     return b.ratio - a.ratio;
   });
-  return cands.length ? cands[0].t : null;
+  const seen = {};
+  const out = [];
+  for (const c of cands) {
+    const key = String(c.t.title || "").toLowerCase().slice(0, 40);
+    if (seen[key]) continue;
+    seen[key] = 1;
+    out.push(c.t);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function scTrackById(id) {
+  return fetch("https://api-v2.soundcloud.com/tracks/" + id + "?client_id=" + SC_CID)
+    .then(function (r) { return r.json(); })
+    .catch(function () { return null; });
+}
+
+function scButtons(tracks) {
+  const rows = [];
+  for (let i = 0; i < Math.min(3, tracks.length); i++) {
+    const t = tracks[i];
+    const dur = Math.round((t.duration || 0) / 1000);
+    const label = (i + 1) + ". " + String(t.title || "").slice(0, 34) + " — " +
+      String((t.user || {}).username || "").slice(0, 20) + " (" + Math.floor(dur / 60) + ":" + String(dur % 60).padStart(2, "0") + ")";
+    rows.push([{ text: label, callback_data: "sc:" + t.id }]);
+  }
+  return { inline_keyboard: rows };
 }
 
 async function scAudioBytes(trackId) {
@@ -212,7 +251,13 @@ export default {
     if (u.callback_query) {
       const cq = u.callback_query;
       await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
-      const s = await songById(String(cq.data || "").slice(2));
+      const data = String(cq.data || "");
+      if (data.indexOf("sc:") === 0) {
+        const tr = await scTrackById(data.slice(3));
+        if (tr) await sendSoundCloud(env, cq.message.chat.id, tr);
+        return new Response("ok");
+      }
+      const s = await songById(data.slice(2));
       if (s) await sendSong(env, cq.message.chat.id, s);
       return new Response("ok");
     }
@@ -251,10 +296,17 @@ export default {
       try {
         const qTokens = norm(text).split(" ").filter(Boolean);
         const items = await scSearch(text);
-        const pick = scPick(items, qTokens, norm(text));
-        if (pick) {
-          const okSc = await sendSoundCloud(env, chatId, pick);
+        const ranked = scRank(items, qTokens, norm(text));
+        if (ranked.length === 1) {
+          const okSc = await sendSoundCloud(env, chatId, ranked[0]);
           if (okSc) return new Response("ok");
+        } else if (ranked.length > 1) {
+          await tg(env, "sendMessage", {
+            chat_id: chatId,
+            text: "اختار الأغنية اللي تحبها:",
+            reply_markup: scButtons(ranked),
+          });
+          return new Response("ok");
         }
       } catch (e) {}
     }
