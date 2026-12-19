@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: music-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /healthz
+    envVars:
+      - key: BOT_TOKEN
+        sync: false          # set it in the Render dashboard
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: MAX_DURATION
+        value: "720"
+      - key: MAX_FILE_MB
+        value: "50"
+      - key: SOURCES
+        value: "soundcloud,jiosaavn,youtube"

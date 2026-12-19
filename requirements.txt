@@ -1,0 +1,4 @@
+aiogram==3.31.0
+yt-dlp>=2026.10.21
+mutagen>=1.47.0
+aiohttp>=3.9.0
