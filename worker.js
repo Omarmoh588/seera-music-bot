@@ -101,6 +101,76 @@ async function songById(id) {
   return Array.isArray(data) ? data[0] : data;
 }
 
+
+const SC_CID = "wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t";
+
+async function scSearch(q) {
+  const url = "https://api-v2.soundcloud.com/search/tracks?q=" + encodeURIComponent(q) + "&client_id=" + SC_CID + "&limit=8";
+  const r = await fetch(url);
+  if (!r.ok) return [];
+  const d = await r.json();
+  return d.collection || [];
+}
+
+function scPick(items, qTokens) {
+  const scored = items.map(function (t) {
+    const dur = Math.round((t.duration || 0) / 1000);
+    if (dur < 60 || dur > 720) return { t: t, sc: -1 };
+    const title = norm(t.title);
+    const user = norm((t.user || {}).username);
+    let hit = 0;
+    for (const w of qTokens) { if (title.indexOf(w) >= 0 || user.indexOf(w) >= 0) hit++; }
+    return { t: t, sc: hit / Math.max(1, qTokens.length) };
+  }).filter(function (x) { return x.sc >= 0.5; });
+  scored.sort(function (a, b) { return b.sc - a.sc; });
+  return scored.length ? scored[0].t : null;
+}
+
+async function scAudioBytes(trackId) {
+  const meta = await (await fetch("https://api-v2.soundcloud.com/tracks/" + trackId + "?client_id=" + SC_CID)).json();
+  const trs = (meta.media || {}).transcodings || [];
+  const tr = trs.find(function (x) { return x.preset === "aac_160k"; }) || trs[0];
+  if (!tr) return null;
+  const res = await (await fetch(tr.url + "?client_id=" + SC_CID)).json();
+  if (!res || !res.url) return null;
+  const pl = await (await fetch(res.url)).text();
+  const base = res.url.split("?")[0];
+  let initUrl = "";
+  const m = pl.match(/#EXT-X-MAP:URI="([^"]+)"/);
+  if (m) initUrl = m[1].startsWith("http") ? m[1] : new URL(m[1], base).href;
+  const segs = pl.split("\n").map(function (l) { return l.trim(); })
+    .filter(function (l) { return l && l.charAt(0) !== "#"; })
+    .map(function (l) { return l.startsWith("http") ? l : new URL(l, base).href; });
+  const parts = [];
+  if (initUrl) parts.push(new Uint8Array(await (await fetch(initUrl)).arrayBuffer()));
+  for (const u of segs) parts.push(new Uint8Array(await (await fetch(u)).arrayBuffer()));
+  const total = parts.reduce(function (n, p) { return n + p.length; }, 0);
+  if (!total) return null;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+async function sendSoundCloud(env, chatId, track) {
+  const bytes = await scAudioBytes(track.id);
+  if (!bytes) return false;
+  const dur = Math.round((track.duration || 0) / 1000);
+  const title = String(track.title || "audio").slice(0, 120);
+  const artist = String((track.user || {}).username || "Unknown").slice(0, 120);
+  const fd = new FormData();
+  fd.append("chat_id", String(chatId));
+  fd.append("audio", new Blob([bytes], { type: "audio/mp4" }), "song.m4a");
+  fd.append("title", title);
+  fd.append("performer", artist);
+  if (dur) fd.append("duration", String(dur));
+  const art = track.artwork_url || (track.user || {}).avatar_url;
+  if (art) fd.append("thumbnail", String(art).replace("-large", "-t500x500"));
+  fd.append("caption", "🎵 " + title + "\n👤 " + artist);
+  const r = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/sendAudio", { method: "POST", body: fd });
+  try { const j = await r.json(); return !!j.ok; } catch (e) { return false; }
+}
+
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("ok");
@@ -142,6 +212,17 @@ export default {
     const raw = await searchSongs(text);
     const results = rankSongs(raw, text);
     if (!results.length) {
+      // fall back to SoundCloud (full tracks, no ffmpeg needed)
+      try {
+        const qn = norm(text);
+        const qTokens = qn.split(" ").filter(Boolean);
+        const items = await scSearch(text);
+        const pick = scPick(items, qTokens);
+        if (pick) {
+          const okSc = await sendSoundCloud(env, chatId, pick);
+          if (okSc) return new Response("ok");
+        }
+      } catch (e) {}
       await tg(env, "sendMessage", { chat_id: chatId, text: "معلش، ملقيتش حاجة بالاسم ده 🙏 جرّب اسم تاني." });
       return new Response("ok");
     }
